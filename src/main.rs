@@ -1,3 +1,4 @@
+// Suppress the console window on Windows release builds.
 #![windows_subsystem = "windows"]
 
 mod config;
@@ -6,224 +7,244 @@ mod input;
 mod process;
 mod ui;
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use config::{load_config, AppConfig};
+use config::load_config;
 use hook::{start_mouse_hook, UserEvent};
-use input::send_hotkey;
-use ui::{render_radial_wheel, render_settings_ui, RadialResult, SettingsState};
+use ui::{RadialView, SettingsView};
 
-use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
+use gpui_kit::*;
 use image::GenericImageView;
 use muda::{Menu, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
+// ── Tray icon ─────────────────────────────────────────────────────────────────
+
 fn load_tray_icon() -> Option<tray_icon::Icon> {
     let png_bytes = include_bytes!("../assets/app_icon.png");
     if let Ok(img) = image::load_from_memory(png_bytes) {
-        let (width, height) = img.dimensions();
-        let rgba = img.into_rgba8().into_raw();
-        tray_icon::Icon::from_rgba(rgba, width, height).ok()
+        let (w, h) = img.dimensions();
+        let rgba    = img.into_rgba8().into_raw();
+        tray_icon::Icon::from_rgba(rgba, w, h).ok()
     } else {
         None
     }
 }
 
-struct HaloApp {
-    config: AppConfig,
-    settings_state: SettingsState,
-    radial_visible: bool,
-    settings_visible: bool,
-    active_process: String,
-    rx: Receiver<UserEvent>,
-}
+// ── Entry point ───────────────────────────────────────────────────────────────
 
-impl HaloApp {
-    fn new(config: AppConfig, rx: Receiver<UserEvent>) -> Self {
-        let settings_state = SettingsState::new(&config);
-        Self {
-            config,
-            settings_state,
-            radial_visible: false,
-            settings_visible: false,
-            active_process: String::new(),
-            rx,
-        }
-    }
-}
-
-impl eframe::App for HaloApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Handle incoming events from mouse hook and tray menu
-        while let Ok(event) = self.rx.try_recv() {
-            match event {
-                UserEvent::ShowRadial { x, y, process_name } => {
-                    self.radial_visible = true;
-                    self.active_process = process_name;
-                    let pos_x = (x - 260).max(0);
-                    let pos_y = (y - 260).max(0);
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(pos_x as f32, pos_y as f32)));
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx.request_repaint();
-                }
-                UserEvent::OpenSettings => {
-                    self.settings_visible = true;
-                    self.radial_visible = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                    ctx.request_repaint();
-                }
-                UserEvent::CloseRadial => {
-                    self.radial_visible = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                }
-                UserEvent::Quit => {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-        }
-
-        // 1. Render Radial Overlay (Main Window)
-        if self.radial_visible {
-            let profile = self.config.get_profile_for_executable(&self.active_process).clone();
-            let theme = self.config.theme.clone();
-            let radius = self.config.base_radius as f32;
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show(ctx, |ui| {
-                    let res = render_radial_wheel(ui, &profile, &theme, radius);
-                    match res {
-                        RadialResult::Execute(act) => {
-                            self.radial_visible = false;
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-
-                            if act.r#type == "internal" && act.value == "open_settings" {
-                                self.settings_visible = true;
-                            } else if act.r#type == "hotkey" {
-                                let val_str = act.value.clone();
-                                thread::spawn(move || {
-                                    thread::sleep(Duration::from_millis(60));
-                                    send_hotkey(&val_str);
-                                });
-                            }
-                        }
-                        RadialResult::Close => {
-                            self.radial_visible = false;
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        }
-                        RadialResult::None => {}
-                    }
-                });
-
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.radial_visible = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            }
-        }
-
-        // 2. Render Settings Window (Secondary Viewport)
-        if self.settings_visible {
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("halo_settings_window"),
-                ViewportBuilder::default()
-                    .with_title("Halo Settings")
-                    .with_inner_size([960.0, 640.0])
-                    .with_resizable(true),
-                |ctx, _class| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        render_settings_ui(ui, &mut self.config, &mut self.settings_state);
-                    });
-
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        self.settings_visible = false;
-                    }
-                },
-            );
-        }
-
-        // Smooth 60fps tracking when overlay or settings is active
-        if self.radial_visible || self.settings_visible {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-    }
-}
-
-fn main() -> Result<(), eframe::Error> {
+fn main() {
     let (tx, rx) = channel::<UserEvent>();
+    let rx = Arc::new(Mutex::new(rx));
 
-    // System Tray Menu setup
-    let tray_menu = Menu::new();
-    let item_settings = MenuItem::new("Halo Settings", true, None);
-    let item_toggle = MenuItem::new("Toggle Radial Menu", true, None);
-    let item_exit = MenuItem::new("Exit", true, None);
+    // ── System tray setup ─────────────────────────────────────────────────────
+    let tray_menu    = Menu::new();
+    let item_settings = MenuItem::new("Halo Settings",    true, None);
+    let item_toggle   = MenuItem::new("Toggle Radial",    true, None);
+    let item_exit     = MenuItem::new("Exit",             true, None);
     let _ = tray_menu.append_items(&[&item_settings, &item_toggle, &item_exit]);
 
-    let mut tray_builder = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu.clone()))
-        .with_tooltip("Halo - Radial Shortcut Menu");
-
-    if let Some(icon) = load_tray_icon() {
-        tray_builder = tray_builder.with_icon(icon);
-    }
-    let _tray_icon: Option<TrayIcon> = tray_builder.build().ok();
-
     let settings_id = item_settings.id().clone();
-    let toggle_id = item_toggle.id().clone();
-    let exit_id = item_exit.id().clone();
+    let toggle_id   = item_toggle.id().clone();
+    let exit_id     = item_exit.id().clone();
+
+    let mut builder = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("Halo – Radial Shortcut Menu");
+    if let Some(icon) = load_tray_icon() {
+        builder = builder.with_icon(icon);
+    }
+    let _tray: Option<TrayIcon> = builder.build().ok();
+
+    // ── Tray event thread ─────────────────────────────────────────────────────
+    let tx_tray = tx.clone();
+    thread::spawn(move || {
+        let menu_rx = muda::MenuEvent::receiver();
+        loop {
+            if let Ok(event) = menu_rx.recv() {
+                if event.id == settings_id {
+                    let _ = tx_tray.send(UserEvent::OpenSettings);
+                } else if event.id == toggle_id {
+                    let _ = tx_tray.send(UserEvent::ShowRadial {
+                        x:            600,
+                        y:            400,
+                        process_name: String::new(),
+                    });
+                } else if event.id == exit_id {
+                    let _ = tx_tray.send(UserEvent::Quit);
+                    break;
+                }
+            }
+        }
+    });
+
+    // ── Global low-level mouse hook ───────────────────────────────────────────
+    start_mouse_hook(tx.clone());
 
     let config = load_config();
 
-    // Native Options for the Radial Overlay (Main Window)
-    let native_options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("Halo Radial")
-            .with_inner_size([520.0, 520.0])
-            .with_transparent(true)
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_visible(false),
-        ..Default::default()
-    };
+    // ── GPUI Kit application ──────────────────────────────────────────────────
+    gpui_kit::application().run(move |cx: &mut AppContext| {
+        gpui_kit::init(cx);
 
-    eframe::run_native(
-        "Halo",
-        native_options,
-        Box::new(move |cc| {
-            // Start background global mouse hook and link egui_ctx for 0-latency wakeups
-            start_mouse_hook(tx.clone(), cc.egui_ctx.clone());
+        // Shared handles so the event-polling task can open/close windows.
+        let settings_win: Arc<Mutex<Option<WindowHandle<SettingsView>>>> =
+            Arc::new(Mutex::new(None));
+        let radial_win: Arc<Mutex<Option<WindowHandle<RadialView>>>> =
+            Arc::new(Mutex::new(None));
 
-            // Spawn tray event listener thread with egui_ctx wakeup
-            let tx_tray = tx.clone();
-            let ctx_tray = cc.egui_ctx.clone();
-            thread::spawn(move || {
-                let menu_channel = muda::MenuEvent::receiver();
-                while let Ok(event) = menu_channel.recv() {
-                    if event.id == settings_id {
-                        let _ = tx_tray.send(UserEvent::OpenSettings);
-                        ctx_tray.request_repaint();
-                    } else if event.id == toggle_id {
-                        let _ = tx_tray.send(UserEvent::ShowRadial {
-                            x: 600,
-                            y: 400,
-                            process_name: String::new(),
-                        });
-                        ctx_tray.request_repaint();
-                    } else if event.id == exit_id {
-                        let _ = tx_tray.send(UserEvent::Quit);
-                        ctx_tray.request_repaint();
-                        break;
+        let config     = Arc::new(Mutex::new(config));
+        let tx_actions = tx.clone();
+
+        // Clone Arcs for the spawn closure.
+        let sw  = settings_win.clone();
+        let rw  = radial_win.clone();
+        let cfg = config.clone();
+        let rx2 = rx.clone();
+
+        // ── Event-polling background task ─────────────────────────────────────
+        cx.spawn(move |mut async_cx: AsyncAppContext| async move {
+            loop {
+                // Drain the channel.
+                let events: Vec<UserEvent> = {
+                    let guard = rx2.lock().unwrap();
+                    let mut v = Vec::new();
+                    while let Ok(e) = guard.try_recv() {
+                        v.push(e);
+                    }
+                    v
+                };
+
+                for event in events {
+                    match event {
+                        UserEvent::ShowRadial { x, y, process_name } => {
+                            let profile = {
+                                let c = cfg.lock().unwrap();
+                                c.get_profile_for_executable(&process_name).clone()
+                            };
+                            let (theme, base_radius) = {
+                                let c = cfg.lock().unwrap();
+                                (c.theme.clone(), c.base_radius)
+                            };
+                            let tx2  = tx_actions.clone();
+                            let rw2  = rw.clone();
+
+                            async_cx.update(move |cx| {
+                                // Close any existing radial window first.
+                                if let Some(handle) = rw2.lock().unwrap().take() {
+                                    handle.update(cx, |_, cx| cx.remove_window()).ok();
+                                }
+
+                                let win_sz  = 560.0_f32;
+                                let win_x   = (x as f32 - win_sz / 2.0).max(0.0);
+                                let win_y   = (y as f32 - win_sz / 2.0).max(0.0);
+
+                                let options = WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                                        origin: point(px(win_x), px(win_y)),
+                                        size:   size(px(win_sz), px(win_sz)),
+                                    })),
+                                    window_background: WindowBackgroundAppearance::Transparent,
+                                    titlebar:    None,
+                                    is_resizable: false,
+                                    is_movable:   false,
+                                    focus:        true,
+                                    show:         true,
+                                    ..Default::default()
+                                };
+
+                                let result = cx.open_window(options, move |_, cx| {
+                                    cx.new(|_| RadialView::new(
+                                        profile,
+                                        theme,
+                                        base_radius as f32,
+                                        tx2,
+                                    ))
+                                });
+
+                                if let Ok(handle) = result {
+                                    *rw2.lock().unwrap() = Some(handle);
+                                }
+                            })
+                            .ok();
+                        }
+
+                        UserEvent::OpenSettings => {
+                            let snap = {
+                                let c = cfg.lock().unwrap();
+                                c.clone()
+                            };
+                            let sw2 = sw.clone();
+
+                            async_cx.update(move |cx| {
+                                // If settings window already open, skip.
+                                {
+                                    let guard = sw2.lock().unwrap();
+                                    if let Some(h) = guard.as_ref() {
+                                        if h.update(cx, |_, _| {}).is_ok() {
+                                            return; // window still alive — just focus it
+                                        }
+                                    }
+                                }
+
+                                let options = WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(
+                                        Bounds::centered(
+                                            None,
+                                            size(px(960.0), px(640.0)),
+                                            cx,
+                                        ),
+                                    )),
+                                    titlebar: Some(TitlebarOptions {
+                                        title:              Some("Halo Settings".into()),
+                                        appears_transparent: false,
+                                        ..Default::default()
+                                    }),
+                                    is_resizable: true,
+                                    focus:        true,
+                                    show:         true,
+                                    ..Default::default()
+                                };
+
+                                let slot = Arc::new(Mutex::new(()));
+                                let result = cx.open_window(options, move |_, cx| {
+                                    cx.new(|_| SettingsView::new(snap, slot))
+                                });
+
+                                if let Ok(handle) = result {
+                                    *sw2.lock().unwrap() = Some(handle);
+                                }
+                            })
+                            .ok();
+                        }
+
+                        UserEvent::CloseRadial => {
+                            let rw2 = rw.clone();
+                            async_cx.update(move |cx| {
+                                if let Some(handle) = rw2.lock().unwrap().take() {
+                                    handle.update(cx, |_, cx| cx.remove_window()).ok();
+                                }
+                            })
+                            .ok();
+                        }
+
+                        UserEvent::Quit => {
+                            async_cx.update(|cx| cx.quit()).ok();
+                            break;
+                        }
                     }
                 }
-            });
 
-            Ok(Box::new(HaloApp::new(config, rx)))
-        }),
-    )
+                // Yield for ~8 ms so the GPUI event loop can run between polls.
+                async_cx
+                    .background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+            }
+        })
+        .detach();
+    });
 }
