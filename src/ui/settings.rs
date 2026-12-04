@@ -1,6 +1,7 @@
 use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::config::{save_config, ActionItem, AppConfig, AppProfile};

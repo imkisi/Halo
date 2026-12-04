@@ -88,6 +88,7 @@ fn main() {
 
     // ── GPUI Kit application ──────────────────────────────────────────────────
     gpui_kit::application().run(move |cx: &mut AppContext| {
+    gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
 
         // Shared handles so the event-polling task can open/close windows.

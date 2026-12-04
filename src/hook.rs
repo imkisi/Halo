@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::process::get_active_process_name;
